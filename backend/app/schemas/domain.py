@@ -163,7 +163,7 @@ class SessionCreate(BaseModel):
     teacher_id: Optional[str] = None
     start_time: datetime
     end_time: datetime
-    late_grace_minutes: int = 15
+    late_grace_minutes: int = 8
 
 
 class SessionOut(BaseModel):
@@ -235,6 +235,8 @@ class DashboardStatisticsOut(BaseModel):
     late_today: int
     absent_today: int
     overall_attendance_pct: float
+    scheduled_classes_today: List[str] = []
+    scheduled_sessions_count: int = 0
     active_session: Optional[Dict[str, Any]] = None
     camera_health: Dict[str, Any]
 

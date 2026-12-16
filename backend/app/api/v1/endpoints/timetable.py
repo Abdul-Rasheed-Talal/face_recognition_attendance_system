@@ -46,7 +46,7 @@ class TimetableSlotCreate(BaseModel):
     teacher_name: str = Field(default="", max_length=100)
     start_time_str: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     end_time_str: str = Field(..., pattern=r"^\d{2}:\d{2}$")
-    late_grace_minutes: int = Field(default=15, ge=0, le=120)
+    late_grace_minutes: int = Field(default=8, ge=0, le=120)
 
 
 class TimetableSlotUpdate(BaseModel):
@@ -98,7 +98,7 @@ class ExtraSessionCreate(BaseModel):
     teacher_name: str = Field(default="", max_length=100)
     start_time_str: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     end_time_str: str = Field(..., pattern=r"^\d{2}:\d{2}$")
-    late_grace_minutes: int = Field(default=15, ge=0, le=120)
+    late_grace_minutes: int = Field(default=8, ge=0, le=120)
     status_note: Optional[str] = "Extra / Makeup Lab Class"
 
 

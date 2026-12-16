@@ -1,48 +1,101 @@
 """
-Real-Time CPU-Optimized Face Anti-Spoofing (Presentation Attack Detection).
-Blocks printed photos, posters, and smartphone/tablet screen replay attacks
-in < 4 ms per face on CPU without requiring CUDA or heavy external models.
+Real-Time Deep Learning Face Anti-Spoofing (Presentation Attack Detection).
+Uses the pre-trained Silent-Face-Anti-Spoofing MiniFASNetV2 ONNX neural network
+(2.7x context crop -> 80x80 BGR -> 3-class softmax: 0=Print/Paper, 1=Real Live, 2=Screen/Replay)
+running natively in OpenCV DNN on CPU (~5-8 ms per face), combined with static-photo motion checks.
 """
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+import logging
+import os
+from typing import Dict, List, Optional
 import cv2
 import numpy as np
 
 from backend.app.cv.types import DetectedFace, TrackedFace
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class LivenessResult:
     """Result of anti-spoofing / presentation attack evaluation."""
     is_live: bool
-    score: float  # 0.0 (definitely spoof) -> 1.0 (definitely live)
+    score: float  # Probability of being a REAL live human face (0.0 -> 1.0)
     reason: str
     signals: Dict[str, float]
 
 
 class FaceAntiSpoofDetector:
     """
-    Multi-signal passive liveness detector combining:
-    1. YCrCb / HSV chrominance richness & specular screen-glare detection
-    2. High-frequency skin micro-texture vs flat print/poster energy
-    3. Surrounding rectangular bezel / paper-edge border detection
-    4. Multi-frame 3D landmark parallax & natural micro-motion analysis
+    Deep Learning MiniFASNetV2 ONNX Anti-Spoofing Detector.
+    Specifically trained to block:
+    - Smartphone & laptop screen replay attacks (class 2)
+    - Printed photos, posters, and paper cut-outs (class 0)
+    while passing real live human faces (class 1).
     """
 
     def __init__(
         self,
-        liveness_threshold: float = 0.48,
-        min_face_size_for_check: int = 36,
+        model_path: str = "./models/minifasnet_v2.onnx",
+        liveness_threshold: float = 0.45,
+        screen_block_threshold: float = 0.35,
+        print_block_threshold: float = 0.58,
+        crop_scale: float = 2.7,
+        input_size: int = 80,
+        min_face_size_for_check: int = 28,
     ):
+        self.model_path = model_path
         self.liveness_threshold = liveness_threshold
+        self.screen_block_threshold = screen_block_threshold
+        self.print_block_threshold = print_block_threshold
+        self.crop_scale = crop_scale
+        self.input_size = input_size
         self.min_face_size_for_check = min_face_size_for_check
 
-        # track_id -> deque of (norm_nose_x, norm_nose_y, mean_gray_patch_hash)
+        self._net: Optional[cv2.dnn.Net] = None
+        if os.path.exists(self.model_path):
+            try:
+                self._net = cv2.dnn.readNetFromONNX(self.model_path)
+                self._net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+                self._net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+                logger.info(f"MiniFASNetV2 Anti-Spoofing ONNX model loaded from {self.model_path}")
+            except Exception as e:
+                logger.error(f"Failed loading MiniFASNetV2 ONNX model: {e}")
+                self._net = None
+        else:
+            logger.warning(f"MiniFASNetV2 ONNX model not found at {self.model_path}; anti-spoofing degraded.")
+
+        # Temporal smoothing buffers per track_id
+        self._track_prob_history: Dict[int, deque] = {}
         self._track_motion_history: Dict[int, deque] = {}
-        # track_id -> deque of recent liveness scores for temporal smoothing
-        self._track_score_history: Dict[int, deque] = {}
+        self._track_spoof_streak: Dict[int, int] = {}
+
+    def _crop_context_box(self, frame_bgr: np.ndarray, bbox: tuple) -> np.ndarray:
+        """
+        Official Silent-Face-Anti-Spoofing 2.7x context crop centered on the face bbox.
+        Capturing 2.7x context around the face allows MiniFASNetV2 to inspect phone/laptop
+        bezels, screen backlight transitions, paper edges, and 3D head-to-background depth.
+        """
+        src_h, src_w = frame_bgr.shape[:2]
+        x, y, box_w, box_h = bbox
+
+        scale = min((src_h - 1) / max(1, box_h), min((src_w - 1) / max(1, box_w), self.crop_scale))
+        new_w = box_w * scale
+        new_h = box_h * scale
+        center_x = x + box_w / 2.0
+        center_y = y + box_h / 2.0
+
+        left_x = max(0, int(center_x - new_w / 2.0))
+        top_y = max(0, int(center_y - new_h / 2.0))
+        right_x = min(src_w - 1, int(center_x + new_w / 2.0))
+        bottom_y = min(src_h - 1, int(center_y + new_h / 2.0))
+
+        crop = frame_bgr[top_y : bottom_y + 1, left_x : right_x + 1]
+        if crop.size == 0:
+            return cv2.resize(frame_bgr, (self.input_size, self.input_size))
+        return cv2.resize(crop, (self.input_size, self.input_size), interpolation=cv2.INTER_LINEAR)
 
     def evaluate(
         self,
@@ -50,224 +103,127 @@ class FaceAntiSpoofDetector:
         det: DetectedFace,
         track: Optional[TrackedFace] = None,
     ) -> LivenessResult:
-        """
-        Evaluates whether a detected face is a live person or a spoof (photo/poster/screen).
-        """
-        h_img, w_img = frame_bgr.shape[:2]
+        """Evaluates whether the detected face is a real live person or a spoof (phone/laptop/photo)."""
         x, y, w, h = det.bbox
+        if w < self.min_face_size_for_check or h < self.min_face_size_for_check:
+            return LivenessResult(
+                is_live=False,
+                score=0.0,
+                reason="Face too small/far to verify liveness",
+                signals={},
+            )
 
-        # Clamp ROI safely
-        x1 = max(0, x)
-        y1 = max(0, y)
-        x2 = min(w_img, x + w)
-        y2 = min(h_img, y + h)
-        fw, fh = x2 - x1, y2 - y1
+        if self._net is None:
+            return LivenessResult(is_live=True, score=0.5, reason="Anti-spoof model unavailable", signals={})
 
-        if fw < self.min_face_size_for_check or fh < self.min_face_size_for_check:
-            # Too small/far to reliably run texture anti-spoof — allow neutral pass
-            return LivenessResult(is_live=True, score=0.65, reason="Face too far for texture check", signals={})
-
-        face_bgr = frame_bgr[y1:y2, x1:x2]
-        # Normalize to fixed 96x96 patch for consistent, fast (<2ms) feature metrics
-        face_norm = cv2.resize(face_bgr, (96, 96), interpolation=cv2.INTER_LINEAR)
-
-        # --- Signal 1: Color Richness & Screen Glare (YCrCb + HSV) ---
-        ycrcb = cv2.cvtColor(face_norm, cv2.COLOR_BGR2YCrCb)
-        y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
-        cr_std = float(np.std(cr_ch))
-        cb_std = float(np.std(cb_ch))
-        chroma_richness = (cr_std + cb_std) / 2.0
-
-        hsv = cv2.cvtColor(face_norm, cv2.COLOR_BGR2HSV)
-        s_ch = hsv[:, :, 1]
-        v_ch = hsv[:, :, 2]
-        sat_std = float(np.std(s_ch))
-
-        # Specular screen glare / over-bright white phone display ratio
-        glare_ratio = float(np.mean(v_ch > 246))
-
-        # Blue-cast ratio (screens often emit cooler blue bias compared to skin)
-        b_mean = float(np.mean(face_norm[:, :, 0]))
-        r_mean = float(np.mean(face_norm[:, :, 2])) + 1e-5
-        blue_dominance = b_mean / r_mean
-
-        color_score = 1.0
-        color_flag = ""
-        if chroma_richness < 5.5 and sat_std < 14.0:
-            # Extremely flat grayscale / washed-out printed poster
-            color_score -= 0.45
-            color_flag = "Flat printed photo/poster color"
-        elif chroma_richness < 7.5:
-            color_score -= 0.20
-
-        if glare_ratio > 0.28:
-            # Strong specular glare typical of glossy paper or backlit phone screen
-            color_score -= 0.40
-            color_flag = color_flag or "Glossy screen/photo glare detected"
-        elif glare_ratio > 0.18:
-            color_score -= 0.15
-
-        if blue_dominance > 1.38:
-            # Unnatural blue-shifted backlit screen
-            color_score -= 0.25
-            color_flag = color_flag or "Backlit screen color shift"
-
-        color_score = max(0.0, min(1.0, color_score))
-
-        # --- Signal 2: Frequency / Moiré & Print Texture Analysis ---
-        gray = cv2.cvtColor(face_norm, cv2.COLOR_BGR2GRAY)
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-
-        # High-frequency energy ratio via Difference of Gaussians
-        blur_small = cv2.GaussianBlur(gray, (3, 3), 0)
-        blur_large = cv2.GaussianBlur(gray, (9, 9), 0)
-        dog = cv2.absdiff(blur_small, blur_large)
-        mid_freq_energy = float(np.mean(dog))
-
-        # Fine pixel-level noise / screen moiré (pixel diff between raw and 3x3 blur)
-        high_freq_diff = float(np.mean(cv2.absdiff(gray, blur_small)))
-        moire_ratio = high_freq_diff / (mid_freq_energy + 1e-4)
-
-        texture_score = 1.0
-        texture_flag = ""
-        if lap_var < 28.0 and mid_freq_energy < 3.2:
-            # Overly smooth/flat low-detail poster or blurry photo
-            texture_score -= 0.35
-            texture_flag = "Low-detail flat photo texture"
-        if moire_ratio > 0.88 and lap_var > 450.0:
-            # Strong pixel grid / screen moiré pattern
-            texture_score -= 0.42
-            texture_flag = "Digital screen pixel/moiré pattern"
-        texture_score = max(0.0, min(1.0, texture_score))
-
-        # --- Signal 3: Rectangular Phone Bezel / Photo Paper Border Check ---
-        border_score = 1.0
-        border_flag = ""
-        pad_x = int(fw * 0.40)
-        pad_y = int(fh * 0.40)
-        bx1 = max(0, x1 - pad_x)
-        by1 = max(0, y1 - pad_y)
-        bx2 = min(w_img, x2 + pad_x)
-        by2 = min(h_img, y2 + pad_y)
-        surround = frame_bgr[by1:by2, bx1:bx2]
-
-        if surround.shape[0] > 60 and surround.shape[1] > 60:
-            sur_small = cv2.resize(surround, (120, 120), interpolation=cv2.INTER_LINEAR)
-            sur_gray = cv2.cvtColor(sur_small, cv2.COLOR_BGR2GRAY)
-            edges = cv2.Canny(sur_gray, 70, 180)
-            # Mask out inner face region so we only inspect the frame *around* the face
-            edges[28:92, 28:92] = 0
-
-            # Count strong long straight horizontal & vertical lines (phone bezel / paper edges)
-            lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=32, minLineLength=42, maxLineGap=6)
-            horiz_lines = 0
-            vert_lines = 0
-            if lines is not None:
-                for line in lines.reshape(-1, 4):
-                    lx1, ly1, lx2, ly2 = int(line[0]), int(line[1]), int(line[2]), int(line[3])
-                    dx = abs(lx2 - lx1)
-                    dy = abs(ly2 - ly1)
-                    if dx > 35 and dy < 6:
-                        horiz_lines += 1
-                    elif dy > 35 and dx < 6:
-                        vert_lines += 1
-
-            if horiz_lines >= 2 and vert_lines >= 2:
-                # Clear rectangular frame (phone/tablet/printed card) surrounding face!
-                border_score = 0.25
-                border_flag = "Rectangular photo/phone frame detected"
-            elif (horiz_lines >= 1 and vert_lines >= 1) and (glare_ratio > 0.06 or blue_dominance > 1.18):
-                border_score = 0.45
-                border_flag = "Possible phone/photo edge detected"
-
-        # --- Signal 4: Temporal Micro-Motion & 3D Landmark Parallax ---
-        motion_score = 0.78  # Neutral-positive default on first frame
-        motion_flag = ""
-        if track is not None:
-            tid = track.track_id
-            hist = self._track_motion_history.setdefault(tid, deque(maxlen=8))
-
-            # Compute normalized landmark geometry (nose relative to eyes)
-            lm = det.landmarks
-            eye_dx = lm.right_eye[0] - lm.left_eye[0]
-            eye_dy = lm.right_eye[1] - lm.left_eye[1]
-            inter_ocular = float(np.hypot(eye_dx, eye_dy)) + 1e-4
-            rel_nose_x = (lm.nose_tip[0] - lm.left_eye[0]) / inter_ocular
-            rel_nose_y = (lm.nose_tip[1] - lm.left_eye[1]) / inter_ocular
-            small_patch = cv2.resize(gray, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
-
-            hist.append((rel_nose_x, rel_nose_y, small_patch))
-
-            if len(hist) >= 4:
-                # Check pixel-level temporal difference & 3D landmark ratio variation
-                diffs = [
-                    float(np.mean(np.abs(hist[i][2] - hist[i - 1][2])))
-                    for i in range(1, len(hist))
-                ]
-                avg_patch_diff = sum(diffs) / len(diffs)
-                nose_xs = [p[0] for p in hist]
-                nose_ys = [p[1] for p in hist]
-                lm_jitter = float(np.std(nose_xs) + np.std(nose_ys))
-
-                if avg_patch_diff < 1.1 and lm_jitter < 0.008:
-                    # Completely frozen static photo / poster mounted in front of camera
-                    motion_score = 0.20
-                    motion_flag = "Static 2D photo (no natural motion)"
-                elif avg_patch_diff > 2.2 or lm_jitter > 0.025:
-                    # Healthy natural human micro-motion / 3D perspective change
-                    motion_score = 1.0
-
-        # --- Weighted Fusion ---
-        raw_score = (
-            0.30 * color_score
-            + 0.25 * texture_score
-            + 0.25 * border_score
-            + 0.20 * motion_score
+        # 1. Official MiniFASNetV2 2.7x context crop -> (1, 3, 80, 80) raw [0, 255] BGR float32
+        patch = self._crop_context_box(frame_bgr, det.bbox)
+        blob = cv2.dnn.blobFromImage(
+            patch,
+            scalefactor=1.0,
+            size=(self.input_size, self.input_size),
+            mean=(0.0, 0.0, 0.0),
+            swapRB=False,
+            crop=False,
         )
+        self._net.setInput(blob)
+        logits = self._net.forward()[0]
 
-        # Temporal smoothing per track to avoid single-frame flicker
+        # Stable softmax
+        exp = np.exp(logits - np.max(logits))
+        probs = exp / np.sum(exp)
+        print_prob = float(probs[0])   # Class 0: Printed photo / paper / mask
+        real_prob = float(probs[1])    # Class 1: Real live face
+        screen_prob = float(probs[2])  # Class 2: Digital mobile / laptop screen replay
+
+        # 2. Temporal smoothing across last 3 frames per track
         if track is not None:
-            s_hist = self._track_score_history.setdefault(track.track_id, deque(maxlen=4))
-            s_hist.append(raw_score)
-            final_score = float(sum(s_hist) / len(s_hist))
+            hist = self._track_prob_history.setdefault(track.track_id, deque(maxlen=3))
+            hist.append((print_prob, real_prob, screen_prob))
+            avg_print = sum(p[0] for p in hist) / len(hist)
+            avg_real = sum(p[1] for p in hist) / len(hist)
+            avg_screen = sum(p[2] for p in hist) / len(hist)
         else:
-            final_score = float(raw_score)
+            avg_print, avg_real, avg_screen = print_prob, real_prob, screen_prob
 
-        # Strong single-signal vetoes for obvious presentation attacks
-        is_live = final_score >= self.liveness_threshold
-        if border_score <= 0.25 and (color_score < 0.85 or texture_score < 0.85):
-            is_live = False
-            final_score = min(final_score, 0.32)
-        if color_score <= 0.20:
-            # Extreme flatness (grayscale print) or blown-out white screen
-            is_live = False
-            final_score = min(final_score, 0.30)
-        if motion_score <= 0.22:
-            # Completely static 2D picture/poster held in front of camera
-            is_live = False
-            final_score = min(final_score, 0.28)
+        # 3. Secondary static-2D-photo check (catches stationary poster mounted at gate)
+        is_frozen_static = False
+        if track is not None:
+            h_img, w_img = frame_bgr.shape[:2]
+            fx1, fy1 = max(0, x), max(0, y)
+            fx2, fy2 = min(w_img, x + w), min(h_img, y + h)
+            if fx2 > fx1 and fy2 > fy1:
+                g = cv2.cvtColor(frame_bgr[fy1:fy2, fx1:fx2], cv2.COLOR_BGR2GRAY)
+                small = cv2.resize(g, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+                m_hist = self._track_motion_history.setdefault(track.track_id, deque(maxlen=7))
+                m_hist.append(small)
+                if len(m_hist) >= 6:
+                    avg_diff = sum(
+                        float(np.mean(np.abs(m_hist[i] - m_hist[i - 1])))
+                        for i in range(1, len(m_hist))
+                    ) / (len(m_hist) - 1)
+                    if avg_diff < 0.85:
+                        is_frozen_static = True
+
+        # 4. Natural walking parallax check (helps distinguish real off-angle/group students
+        # whose 2.7x crop contains neighbors/walls from stationary printed posters)
+        is_naturally_walking = False
+        if track is not None and len(track.trajectory) >= 3:
+            x0, y0 = track.trajectory[max(0, len(track.trajectory) - 5)]
+            x1, y1 = track.trajectory[-1]
+            disp = float(np.hypot(x1 - x0, y1 - y0))
+            if disp >= 10.0:
+                is_naturally_walking = True
+
+        # Decision:
+        # - Strict mobile/laptop screen gate: block immediately if screen >= 0.35 or screen > real.
+        # - Strict static 2D poster gate: block immediately if frozen static.
+        # - Print gate calibrated for real classroom groups & off-angle poses:
+        #   block if print >= 0.58, or real < 0.38, or (print > real and not naturally walking with low screen).
+        screen_spoof = (avg_screen >= self.screen_block_threshold) or (avg_screen > avg_real)
+        print_spoof = (
+            (avg_print >= self.print_block_threshold)
+            or (avg_real < 0.38)
+            or (avg_print > avg_real and not (is_naturally_walking and avg_real >= 0.41 and avg_screen < 0.18))
+        )
+        is_live = (not screen_spoof) and (not print_spoof) and (not is_frozen_static) and (avg_real >= (0.41 if is_naturally_walking else self.liveness_threshold))
+
+        if track is not None:
+            if is_live:
+                self._track_spoof_streak[track.track_id] = 0
+            else:
+                self._track_spoof_streak[track.track_id] = self._track_spoof_streak.get(track.track_id, 0) + 1
 
         if is_live:
-            reason = "Live person verified"
+            reason = f"Live person verified ({avg_real:.0%})"
+        elif is_frozen_static:
+            reason = "Static 2D photo/poster detected"
+        elif screen_spoof or avg_screen >= avg_print:
+            reason = f"Mobile/laptop screen spoof blocked ({avg_screen:.0%})"
         else:
-            reason = border_flag or motion_flag or color_flag or texture_flag or "Spoof attack detected (photo/screen)"
+            reason = f"Printed photo/paper spoof blocked ({avg_print:.0%})"
 
         return LivenessResult(
             is_live=is_live,
-            score=round(final_score, 3),
+            score=round(avg_real, 3),
             reason=reason,
             signals={
-                "color": round(color_score, 2),
-                "texture": round(texture_score, 2),
-                "border": round(border_score, 2),
-                "motion": round(motion_score, 2),
+                "real": round(avg_real, 3),
+                "screen": round(avg_screen, 3),
+                "print": round(avg_print, 3),
             },
         )
+
+    def get_spoof_streak(self, track_id: int) -> int:
+        """Returns consecutive spoof frames observed on this track (suppresses 1-frame flicker banners)."""
+        return self._track_spoof_streak.get(track_id, 0)
 
     def prune_stale_tracks(self, active_track_ids: List[int]) -> None:
         """Cleans up history buffers for ended tracks."""
         active = set(active_track_ids)
+        for tid in [k for k in self._track_prob_history if k not in active]:
+            del self._track_prob_history[tid]
         for tid in [k for k in self._track_motion_history if k not in active]:
             del self._track_motion_history[tid]
-        for tid in [k for k in self._track_score_history if k not in active]:
-            del self._track_score_history[tid]
+        for tid in [k for k in self._track_spoof_streak if k not in active]:
+            del self._track_spoof_streak[tid]

@@ -18,13 +18,30 @@ import { api } from '../services/api';
 interface DashboardViewProps {
   stats: DashboardStatistics | null;
   recentEvents: LiveAttendanceEvent[];
+  latestBannerEvent?: LiveAttendanceEvent | null;
   activeSession?: LabSession | null;
   onRefresh: () => void;
+}
+
+// Safely parse ISO timestamps from backend/WebSocket as UTC if timezone suffix is missing
+function formatLocalTime12h(ts: string, withSeconds = false): string {
+  if (!ts) return '';
+  const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(ts);
+  const normalized = hasTz ? ts : `${ts}Z`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    ...(withSeconds ? { second: '2-digit' } : {}),
+    hour12: true,
+  });
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   stats,
   recentEvents,
+  latestBannerEvent,
   activeSession,
   onRefresh,
 }) => {
@@ -33,16 +50,106 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [streamKey, setStreamKey] = useState(Date.now());
   const [mode, setMode] = useState<'stream' | 'snapshot'>('stream');
   const [snapshotSrc, setSnapshotSrc] = useState<string>('');
-  const streamImgRef = React.useRef<HTMLImageElement | null>(null);
+  const [hasStreamFrame, setHasStreamFrame] = useState(false);
+  const streamCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
 
-  // Explicitly abort MJPEG TCP connection when leaving Gate Monitor tab
+  // Zero-leak binary WebSocket video stream (/ws/camera?raw=0) drawn directly onto <canvas>.
+  // Uses 0 HTTP/1.1 connection slots so Chrome NEVER freezes or leaks sockets when switching tabs!
   useEffect(() => {
-    return () => {
-      if (streamImgRef.current) {
-        streamImgRef.current.src = '';
+    if (mode !== 'stream') return;
+
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let drawing = false;
+
+    const getWsUrl = () => {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const host =
+        window.location.port === '8000'
+          ? window.location.host
+          : `${window.location.hostname}:8000`;
+      return `${proto}//${host}/ws/camera?raw=0`;
+    };
+
+    const connectStream = () => {
+      if (cancelled) return;
+      try {
+        ws = new WebSocket(getWsUrl());
+        ws.binaryType = 'blob';
+
+        ws.onopen = () => {
+          if (!cancelled) setStreamError(false);
+        };
+
+        ws.onmessage = async (evt) => {
+          if (cancelled || !(evt.data instanceof Blob)) return;
+          if (drawing) {
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send('next');
+            return;
+          }
+          drawing = true;
+          try {
+            const canvas = streamCanvasRef.current;
+            const ctx = canvas?.getContext('2d');
+            if (canvas && ctx && typeof createImageBitmap === 'function') {
+              const bitmap = await createImageBitmap(evt.data);
+              try {
+                if (!cancelled && streamCanvasRef.current) {
+                  if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                    canvas.width = bitmap.width;
+                    canvas.height = bitmap.height;
+                  }
+                  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+                  setHasStreamFrame(true);
+                  setStreamError(false);
+                }
+              } finally {
+                bitmap.close();
+              }
+            }
+          } catch {
+            // Skip malformed frame and request next
+          } finally {
+            drawing = false;
+            if (!cancelled && ws && ws.readyState === WebSocket.OPEN) {
+              ws.send('next');
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          if (!cancelled) setStreamError(true);
+        };
+
+        ws.onclose = () => {
+          if (!cancelled) {
+            reconnectTimer = setTimeout(connectStream, 1500);
+          }
+        };
+      } catch {
+        if (!cancelled) {
+          setStreamError(true);
+          reconnectTimer = setTimeout(connectStream, 2000);
+        }
       }
     };
-  }, []);
+
+    connectStream();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.OPEN) ws.send('close');
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [mode, streamKey]);
 
   const camHealth = stats?.camera_health;
   const isCamConnected = camHealth?.camera_connected ?? false;
@@ -61,26 +168,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  // Snapshot polling fallback if stream fails or in snapshot mode
+  // Snapshot polling fallback if user explicitly switches to Snapshot mode
   useEffect(() => {
-    if (mode !== 'snapshot' && !streamError) return;
+    if (mode !== 'snapshot') return;
 
-    // Snapshot fallback polls at 2 s (0.5 FPS), not 250 ms: the old
-    // 4 req/s per open dashboard was pure load on the edge box for a
-    // fallback view. The live MJPEG stream is the primary feed.
     setSnapshotSrc(api.getCameraSnapshotUrl());
     const interval = setInterval(() => {
       setSnapshotSrc(api.getCameraSnapshotUrl());
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [mode, streamError]);
+  }, [mode]);
 
-  const streamUrl = `${api.getCameraStreamUrl()}?k=${streamKey}`;
-  const displaySrc = mode === 'snapshot' || streamError ? (snapshotSrc || api.getCameraSnapshotUrl()) : streamUrl;
+  // Strictly student attendance entries only (never SPOOF_ALERT or nameless rows)
+  const studentGateEntries = recentEvents.filter(
+    (evt) => evt.type === 'ATTENDANCE_RECORDED' && Boolean(evt.student_name)
+  );
 
-  // Latest entry event (first in recent events)
-  const latestEvent = recentEvents[0];
+  // Top banner event (can be SPOOF_ALERT, ATTENDANCE_RECORDED, or ATTENDANCE_NOTICE)
+  const latestEvent = latestBannerEvent ?? studentGateEntries[0];
 
   return (
     <div className="space-y-6">
@@ -97,7 +203,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   Spoof Attempt Blocked
                 </span>
                 <span className="text-[11px] opacity-75">
-                  ({new Date(latestEvent.timestamp).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true })})
+                  ({formatLocalTime12h(latestEvent.timestamp, true)})
                 </span>
               </div>
               <div className="text-sm font-semibold mt-0.5">
@@ -137,7 +243,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {latestEvent.status === 'LATE' ? 'Late Arrival Marked' : 'Attendance Verified'}
                 </span>
                 <span className="text-[11px] opacity-75">
-                  ({new Date(latestEvent.timestamp).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true })})
+                  ({formatLocalTime12h(latestEvent.timestamp, true)})
                 </span>
               </div>
               <div className="text-sm font-bold mt-0.5">
@@ -165,6 +271,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {latestEvent.status === 'LATE' ? 'LATE' : 'PRESENT'}
           </span>
         </div>
+      ) : latestEvent && latestEvent.type === 'ATTENDANCE_NOTICE' ? (
+        <div className="p-4 rounded-2xl border bg-amber-50/70 border-amber-200 text-amber-900 transition-all duration-300 shadow-xs flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-800">
+                  Attendance Window Not Open Yet
+                </span>
+                <span className="text-[11px] opacity-75">
+                  ({formatLocalTime12h(latestEvent.timestamp, true)})
+                </span>
+              </div>
+              <div className="text-sm font-semibold mt-0.5">
+                {latestEvent.message || `${latestEvent.student_name} detected outside scheduled attendance window.`}
+              </div>
+            </div>
+          </div>
+          <span className="text-xs font-bold px-3 py-1 rounded-full uppercase tracking-wider bg-amber-200 text-amber-900">
+            NOT MARKED
+          </span>
+        </div>
       ) : (
         <div className="p-3.5 rounded-2xl bg-white border border-stone-200 shadow-xs flex items-center justify-between text-xs text-stone-600">
           <div className="flex items-center gap-2.5">
@@ -175,18 +305,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* KPI Cards Row */}
+      {/* KPI Cards Row (Strictly Today's Scheduled Timetable Classes) */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        {/* Card 1: Total Enrolled */}
+        {/* Card 1: Scheduled Today */}
         <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center justify-between text-stone-500 mb-2">
-            <span className="text-xs font-semibold">Total Students</span>
+            <span className="text-xs font-semibold">Scheduled Today</span>
             <Users className="w-4 h-4 text-stone-400" />
           </div>
           <div className="text-2xl font-bold text-stone-900 tracking-tight">
             {stats?.total_students ?? '--'}
           </div>
-          <div className="text-[11px] text-stone-500 mt-1">Registered in roster</div>
+          <div className="text-[11px] text-stone-500 mt-1 truncate" title={stats?.scheduled_classes_today?.join(', ') || 'No classes scheduled today'}>
+            {stats?.scheduled_classes_today && stats.scheduled_classes_today.length > 0
+              ? `${stats.scheduled_classes_today.join(', ')} (${stats.scheduled_sessions_count ?? 0} slots)`
+              : 'No classes scheduled today'}
+          </div>
         </div>
 
         {/* Card 2: Present Today */}
@@ -198,7 +332,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="text-2xl font-bold text-emerald-600 tracking-tight">
             {stats?.present_today ?? '--'}
           </div>
-          <div className="text-[11px] text-stone-500 mt-1">Entered on schedule</div>
+          <div className="text-[11px] text-stone-500 mt-1">Today&apos;s scheduled classes</div>
         </div>
 
         {/* Card 3: Late Arrivals */}
@@ -210,19 +344,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="text-2xl font-bold text-amber-600 tracking-tight">
             {stats?.late_today ?? '--'}
           </div>
-          <div className="text-[11px] text-stone-500 mt-1">Exceeded grace threshold</div>
+          <div className="text-[11px] text-stone-500 mt-1">Exceeded 8m grace threshold</div>
         </div>
 
         {/* Card 4: Attendance Rate */}
         <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center justify-between text-stone-500 mb-2">
-            <span className="text-xs font-semibold">Attendance Rate</span>
+            <span className="text-xs font-semibold">Today&apos;s Turnout</span>
             <TrendingUp className="w-4 h-4 text-stone-400" />
           </div>
           <div className="text-2xl font-bold text-stone-900 tracking-tight">
             {stats?.overall_attendance_pct != null ? `${stats.overall_attendance_pct}%` : '--'}
           </div>
-          <div className="text-[11px] text-stone-500 mt-1">Overall session turnout</div>
+          <div className="text-[11px] text-stone-500 mt-1">
+            {stats?.absent_today != null ? `${stats.absent_today} absent from today's classes` : 'Scheduled classes turnout'}
+          </div>
         </div>
       </div>
 
@@ -262,21 +398,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           {/* Video Container */}
           <div className="relative bg-stone-900 aspect-video flex items-center justify-center overflow-hidden">
-            <img
-              ref={streamImgRef}
-              key={streamKey}
-              src={displaySrc}
-              alt="Gate Camera Feed"
-              onError={() => {
-                if (mode === 'stream') {
-                  setStreamError(true);
-                }
-              }}
-              onLoad={() => {
-                if (streamError) setStreamError(false);
-              }}
-              className="w-full h-full object-contain"
-            />
+            {mode === 'snapshot' ? (
+              <img
+                src={snapshotSrc || api.getCameraSnapshotUrl()}
+                alt="Gate Camera Snapshot"
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <>
+                <canvas
+                  ref={streamCanvasRef}
+                  className={`w-full h-full object-contain ${hasStreamFrame ? 'block' : 'hidden'}`}
+                />
+                {!hasStreamFrame && isCamConnected && (
+                  <div className="text-xs text-stone-300">Connecting live video stream...</div>
+                )}
+              </>
+            )}
 
             {/* Offline Overlay if Camera Disconnected */}
             {!isCamConnected && (
@@ -358,17 +496,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <h3 className="text-xs font-bold text-stone-800 uppercase tracking-wider">
                 Recent Gate Entries Today
               </h3>
-              <span className="text-[11px] text-stone-500">{recentEvents.length} recorded</span>
+              <span className="text-[11px] text-stone-500">{studentGateEntries.length} recorded</span>
             </div>
 
             <div className="overflow-y-auto max-h-[380px] divide-y divide-stone-100 flex-1">
-              {recentEvents.length === 0 ? (
+              {studentGateEntries.length === 0 ? (
                 <div className="p-8 text-center text-xs text-stone-400">
                   No attendance entries yet today. Students entering from the gate will appear here automatically.
                 </div>
               ) : (
-                recentEvents.slice(0, 15).map((evt, idx) => (
-                  <div key={idx} className="p-3 flex items-center justify-between hover:bg-stone-50/50 transition">
+                studentGateEntries.slice(0, 20).map((evt, idx) => (
+                  <div key={evt.record_id || idx} className="p-3 flex items-center justify-between hover:bg-stone-50/50 transition">
                     <div className="flex items-center gap-2.5">
                       <div
                         className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
@@ -404,7 +542,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {evt.status === 'LATE' ? 'Late' : 'On-Time'}
                       </span>
                       <div className="text-[10px] text-stone-400 mt-0.5 font-mono">
-                        {new Date(evt.timestamp).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })}
+                        {formatLocalTime12h(evt.timestamp)}
                       </div>
                     </div>
                   </div>

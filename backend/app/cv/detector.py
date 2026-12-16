@@ -65,12 +65,46 @@ class YuNetFaceDetector:
     def calculate_blur_score(face_crop: np.ndarray) -> float:
         """
         Calculates the Laplacian variance of the face crop.
-        Lower values (<60) indicate severe motion blur or out-of-focus capture.
+        Lower values indicate severe motion blur or out-of-focus capture.
         """
         if face_crop.size == 0 or face_crop.shape[0] < 10 or face_crop.shape[1] < 10:
             return 0.0
         gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY) if len(face_crop.shape) == 3 else face_crop
         return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    @staticmethod
+    def estimate_pose_metrics(landmarks: FacialLandmarks) -> Tuple[float, float]:
+        """
+        Estimates head yaw asymmetry and overall frontality from YuNet's 5 landmarks.
+        Returns (yaw_ratio, frontality_weight):
+        - yaw_ratio: ~0.0 frontal, ~0.35 moderate turn (~20-25 deg), ~0.70 strong turn (~35-40 deg), >1.0 extreme profile
+        - frontality_weight: 0.20..1.0 used to weight cleaner frontal frames higher during multi-frame fusion
+        """
+        re_x, re_y = landmarks.right_eye
+        le_x, le_y = landmarks.left_eye
+        nx, ny = landmarks.nose_tip
+        mr_x, mr_y = landmarks.mouth_right
+        ml_x, ml_y = landmarks.mouth_left
+
+        eye_dist = float(np.hypot(le_x - re_x, le_y - re_y))
+        if eye_dist < 4.0:
+            return 1.2, 0.2
+
+        eye_mid_x = 0.5 * (re_x + le_x)
+        eye_mid_y = 0.5 * (re_y + le_y)
+        mouth_mid_y = 0.5 * (mr_y + ml_y)
+
+        # Horizontal nose offset from eye midpoint normalized by half inter-ocular distance
+        yaw_ratio = abs(nx - eye_mid_x) / max(eye_dist * 0.5, 1.0)
+        yaw_ratio = float(min(1.5, yaw_ratio))
+
+        # Vertical pitch deviation (ideal nose sits ~52% down from eye line to mouth line)
+        eye_to_mouth = max(abs(mouth_mid_y - eye_mid_y), 1.0)
+        nose_frac = (ny - eye_mid_y) / eye_to_mouth
+        pitch_dev = abs(nose_frac - 0.52)
+
+        frontality = max(0.20, min(1.0, 1.0 - 0.45 * min(yaw_ratio, 1.1) - 0.35 * min(pitch_dev, 0.8)))
+        return round(yaw_ratio, 3), round(frontality, 3)
 
     def detect(self, frame: np.ndarray) -> List[DetectedFace]:
         """
@@ -107,12 +141,13 @@ class YuNetFaceDetector:
                     mouth_right=(float(det[10]), float(det[11])),
                     mouth_left=(float(det[12]), float(det[13])),
                 )
+                yaw_ratio, frontality = self.estimate_pose_metrics(landmarks)
 
                 # Crop face region for blur assessment
                 face_crop = frame[bbox_y : bbox_y + bbox_h, bbox_x : bbox_x + bbox_w]
                 blur_score = self.calculate_blur_score(face_crop)
 
-                # Quality validation
+                # Quality validation (flexible for groups & off-angle walking, rejects unreadable extremes)
                 is_valid = True
                 rejection_reason = None
 
@@ -125,6 +160,9 @@ class YuNetFaceDetector:
                 elif blur_score < self.laplacian_blur_threshold:
                     is_valid = False
                     rejection_reason = f"Motion blur detected: laplacian {blur_score:.1f} < {self.laplacian_blur_threshold}"
+                elif yaw_ratio > 1.15 or (yaw_ratio > 0.92 and score < 0.72):
+                    is_valid = False
+                    rejection_reason = f"Extreme side profile (yaw={yaw_ratio:.2f})"
 
                 detected = DetectedFace(
                     bbox=(bbox_x, bbox_y, bbox_w, bbox_h),
@@ -134,6 +172,8 @@ class YuNetFaceDetector:
                     blur_score=blur_score,
                     is_valid_quality=is_valid,
                     rejection_reason=rejection_reason,
+                    pose_yaw_ratio=yaw_ratio,
+                    pose_frontality=frontality,
                 )
                 results.append(detected)
 

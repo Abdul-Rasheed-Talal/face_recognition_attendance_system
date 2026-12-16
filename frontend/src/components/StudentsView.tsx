@@ -51,18 +51,144 @@ export const StudentsView: React.FC = () => {
   const [enrollMsg, setEnrollMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isEnrolling, setIsEnrolling] = useState(false);
   const [isCapturingCamera, setIsCapturingCamera] = useState(false);
-  const [livePreviewKey, setLivePreviewKey] = useState<number>(Date.now());
   const [countdown, setCountdown] = useState<number | null>(null);
-  const enrollStreamRef = React.useRef<HTMLImageElement | null>(null);
+  const [hasLiveFrame, setHasLiveFrame] = useState<boolean>(false);
+  const [liveFeedError, setLiveFeedError] = useState<boolean>(false);
+  const latestLiveBlobRef = React.useRef<Blob | null>(null);
+  const liveCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
 
-  // Immediately close raw MJPEG socket when modal closes or switches to frozen preview
+  // Zero-leak binary WebSocket viewfinder (/ws/camera?raw=1) drawn onto <canvas>:
+  // - Uses 0 HTTP/1.1 slots (never blocks API requests or spams access logs)
+  // - Keeps exact displayed frame blob in latestLiveBlobRef for 0ms WYSIWYG snapping
   useEffect(() => {
-    if ((!selectedStudentForEnroll || previewUrl) && enrollStreamRef.current) {
-      enrollStreamRef.current.src = '';
+    if (!selectedStudentForEnroll || previewUrl) {
+      setHasLiveFrame(false);
+      latestLiveBlobRef.current = null;
+      return;
     }
+
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let drawing = false;
+    setHasLiveFrame(false);
+    setLiveFeedError(false);
+
+    const drawBlobToCanvas = async (blob: Blob): Promise<boolean> => {
+      const canvas = liveCanvasRef.current;
+      if (!canvas) return false;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (cancelled || !liveCanvasRef.current) return false;
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          return true;
+        } finally {
+          bitmap.close();
+        }
+      }
+
+      return await new Promise<boolean>((resolve) => {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          if (cancelled || !liveCanvasRef.current) {
+            resolve(false);
+            return;
+          }
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(true);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve(false);
+        };
+        img.src = url;
+      });
+    };
+
+    const getRawWsUrl = () => {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const host =
+        window.location.port === '8000'
+          ? window.location.host
+          : `${window.location.hostname}:8000`;
+      return `${proto}//${host}/ws/camera?raw=1`;
+    };
+
+    const connectRawStream = () => {
+      if (cancelled) return;
+      try {
+        ws = new WebSocket(getRawWsUrl());
+        ws.binaryType = 'blob';
+
+        ws.onmessage = async (evt) => {
+          if (cancelled || !(evt.data instanceof Blob)) return;
+          if (drawing) {
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send('next');
+            return;
+          }
+          drawing = true;
+          try {
+            if (evt.data.size > 500) {
+              const drawn = await drawBlobToCanvas(evt.data);
+              if (drawn && !cancelled) {
+                latestLiveBlobRef.current = evt.data;
+                setHasLiveFrame(true);
+                setLiveFeedError(false);
+              }
+            }
+          } catch {
+            // Skip malformed frame
+          } finally {
+            drawing = false;
+            if (!cancelled && ws && ws.readyState === WebSocket.OPEN) {
+              ws.send('next');
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          if (!cancelled) setLiveFeedError(true);
+        };
+
+        ws.onclose = () => {
+          if (!cancelled) {
+            reconnectTimer = setTimeout(connectRawStream, 1200);
+          }
+        };
+      } catch {
+        if (!cancelled) {
+          setLiveFeedError(true);
+          reconnectTimer = setTimeout(connectRawStream, 1500);
+        }
+      }
+    };
+
+    connectRawStream();
+
     return () => {
-      if (enrollStreamRef.current) {
-        enrollStreamRef.current.src = '';
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.OPEN) ws.send('close');
+          ws.close();
+        } catch {
+          // ignore
+        }
       }
     };
   }, [selectedStudentForEnroll, previewUrl]);
@@ -136,21 +262,20 @@ export const StudentsView: React.FC = () => {
     setPreviewUrl(null);
     setEnrollMsg(null);
     setCountdown(null);
-    setLivePreviewKey(Date.now());
   };
 
-  // Spacebar shortcut inside capture modal for fast hands-free snapping
+  // Spacebar shortcut inside capture modal for fast hands-free snapping (only once live preview is visible!)
   useEffect(() => {
     if (!selectedStudentForEnroll) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !previewUrl && !isCapturingCamera && countdown === null) {
+      if (e.code === 'Space' && hasLiveFrame && !previewUrl && !isCapturingCamera && countdown === null) {
         e.preventDefault();
         handleCaptureFromCamera();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedStudentForEnroll, previewUrl, isCapturingCamera, countdown]);
+  }, [selectedStudentForEnroll, hasLiveFrame, previewUrl, isCapturingCamera, countdown]);
 
   // 3-2-1 Countdown capture helper
   const handleCountdownCapture = () => {
@@ -170,19 +295,23 @@ export const StudentsView: React.FC = () => {
     }, 850);
   };
 
-  // Capture crisp high-res frame directly from live IP camera
+  // Instant 0ms WYSIWYG capture: freezes the EXACT live frame currently shown in the viewfinder
   const handleCaptureFromCamera = async () => {
     setIsCapturingCamera(true);
     setEnrollMsg(null);
     try {
-      const file = await api.captureCameraSnapshotAsFile(
-        `${selectedStudentForEnroll?.roll_number || 'student'}_ipcam.jpg`
-      );
+      const filename = `${selectedStudentForEnroll?.roll_number || 'student'}_ipcam.jpg`;
+      let file: File;
+      if (latestLiveBlobRef.current && latestLiveBlobRef.current.size > 0) {
+        file = new File([latestLiveBlobRef.current], filename, { type: 'image/jpeg' });
+      } else {
+        file = await api.captureCameraSnapshotAsFile(filename);
+      }
       setFaceFile(file);
       setPreviewUrl(URL.createObjectURL(file));
       setEnrollMsg({
         type: 'success',
-        text: 'Snapshot ready! Verify the face is clear and click "Save Face" (or "Save & Next Student").',
+        text: 'Snapshot captured! Verify the face is clear and click "Save Face" (or "Save & Next Student").',
       });
     } catch (err: any) {
       setEnrollMsg({
@@ -727,20 +856,29 @@ export const StudentsView: React.FC = () => {
                   </>
                 ) : (
                   <>
-                    <img
-                      ref={enrollStreamRef}
-                      key={livePreviewKey}
-                      src={`${api.getCameraRawStreamUrl()}?k=${livePreviewKey}`}
-                      alt="Live IP Camera Preview"
-                      className="w-full h-full object-contain"
+                    {/* Always-mounted canvas renders every decoded live JPEG frame with zero broken-image flicker */}
+                    <canvas
+                      ref={liveCanvasRef}
+                      className={`w-full h-full object-contain ${hasLiveFrame ? 'block' : 'hidden'}`}
                     />
+                    {!hasLiveFrame && (
+                      <div className="text-center text-stone-300 text-xs px-4">
+                        {liveFeedError
+                          ? 'Camera feed unavailable — check that your IP camera is connected.'
+                          : 'Connecting to live IP camera preview...'}
+                      </div>
+                    )}
                     {/* Subtle Center Face Alignment Guide */}
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                       <div className="w-44 h-56 rounded-full border-2 border-dashed border-white/65 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]" />
                     </div>
                     <div className="absolute top-3 left-3 px-3 py-1 rounded-full bg-stone-900/80 text-white text-[11px] font-medium flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                      <span>Live IP Camera · Center face in oval &amp; press Space or Snap</span>
+                      <span className={`w-2 h-2 rounded-full ${hasLiveFrame ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                      <span>
+                        {hasLiveFrame
+                          ? 'Live IP Camera · Center face in oval & press Space or Snap'
+                          : 'Connecting to Live IP Camera...'}
+                      </span>
                     </div>
                     {countdown !== null && (
                       <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
@@ -761,17 +899,17 @@ export const StudentsView: React.FC = () => {
                       <button
                         type="button"
                         onClick={handleCaptureFromCamera}
-                        disabled={isCapturingCamera || countdown !== null}
+                        disabled={!hasLiveFrame || isCapturingCamera || countdown !== null}
                         className="px-5 py-2.5 bg-stone-900 hover:bg-stone-800 text-white rounded-xl text-xs font-semibold flex items-center gap-2 shadow-xs cursor-pointer disabled:opacity-50"
                       >
                         <Camera className="w-4 h-4" />
-                        <span>{isCapturingCamera ? 'Capturing...' : 'Snap Photo Now (Space)'}</span>
+                        <span>{isCapturingCamera ? 'Capturing...' : !hasLiveFrame ? 'Waiting for Camera...' : 'Snap Photo Now (Space)'}</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={handleCountdownCapture}
-                        disabled={isCapturingCamera || countdown !== null}
+                        disabled={!hasLiveFrame || isCapturingCamera || countdown !== null}
                         className="px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-800 border border-stone-200 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
                         {countdown !== null ? `Snapping in ${countdown}...` : '3s Timer Snap'}
@@ -801,7 +939,6 @@ export const StudentsView: React.FC = () => {
                         setFaceFile(null);
                         setPreviewUrl(null);
                         setEnrollMsg(null);
-                        setLivePreviewKey(Date.now());
                       }}
                       className="px-4 py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-xl text-xs font-semibold border border-stone-200 flex items-center gap-1.5 cursor-pointer"
                     >

@@ -26,7 +26,7 @@ class VideoStreamReader:
         self,
         source: Union[str, int] = 0,
         reconnect_interval_sec: float = 3.0,
-        watchdog_timeout_sec: float = 3.5,
+        watchdog_timeout_sec: float = 6.0,
         rtsp_transport: str = "tcp",
         buffer_size: int = 1,
     ):
@@ -179,7 +179,7 @@ class VideoStreamReader:
         # Enforce TCP transport for RTSP streams to eliminate UDP packet tearing
         if isinstance(self.source, str) and self.source.startswith("rtsp://"):
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                f"rtsp_transport;{self.rtsp_transport}|fflags;nobuffer|flags;low_delay|max_delay;100000|stimeout;4000000"
+                f"rtsp_transport;{self.rtsp_transport}|fflags;nobuffer+discardcorrupt|flags;low_delay|max_delay;50000|reorder_queue_size;0|stimeout;5000000"
             )
             cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
         else:

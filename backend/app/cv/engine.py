@@ -254,26 +254,34 @@ class VisionRecognitionEngine:
             # 3. Update multi-object tracker
             tracked_faces = self.tracker.update(detections, timestamp)
 
-            # 4. Process each tracked face (Anti-Spoofing -> Recognition -> Confirmation)
+            # 4. Process each tracked face (Group-optimized: skip already-marked tracks!)
             current_frame_matches: Dict[int, RecognitionMatch] = {}
             current_frame_liveness: Dict[int, LivenessResult] = {}
 
-            for track in tracked_faces:
+            # Sort unrecorded tracks first (prioritize longest-tracked & closest faces in crowded groups)
+            unrecorded_tracks = [t for t in tracked_faces if not t.is_attendance_recorded]
+            unrecorded_tracks.sort(
+                key=lambda t: (t.frames_tracked, t.current_bbox[2] * t.current_bbox[3]),
+                reverse=True,
+            )
+
+            # Collect live per-track recognition results first so we can enforce same-frame uniqueness in groups
+            frame_candidates = []  # (track, embedding, quality_weight, match_res)
+
+            for track in unrecorded_tracks:
                 self.line_gate.evaluate_crossing(track, proc_w, proc_h, timestamp)
+                matched_det = track.latest_detection
+                if matched_det is None or not matched_det.is_valid_quality:
+                    continue
 
-                matched_det = None
-                for det in detections:
-                    if det.is_valid_quality and det.bbox == track.current_bbox:
-                        matched_det = det
-                        break
+                try:
+                    # 4a. Passive Anti-Spoofing (blocks printed photos, posters, phone/laptop screens)
+                    liveness = self.antispoof.evaluate(scaled_frame, matched_det, track)
+                    current_frame_liveness[track.track_id] = liveness
 
-                if matched_det is not None:
-                    try:
-                        # 4a. Passive Anti-Spoofing (blocks printed photos, posters, phone screens)
-                        liveness = self.antispoof.evaluate(scaled_frame, matched_det, track)
-                        current_frame_liveness[track.track_id] = liveness
-
-                        if not liveness.is_live:
+                    if not liveness.is_live:
+                        # Require >= 2 consecutive spoof frames before firing alert banner (eliminates 1-frame flicker)
+                        if self.antispoof.get_spoof_streak(track.track_id) >= 2:
                             last_alert = self._spoof_alert_cooldown.get(track.track_id, 0.0)
                             if timestamp - last_alert > 4.0:
                                 self._spoof_alert_cooldown[track.track_id] = timestamp
@@ -294,46 +302,88 @@ class VisionRecognitionEngine:
                                         })
                                     except Exception as cb_err:
                                         logger.debug(f"Spoof callback error: {cb_err}")
-                            # Never mark attendance for a spoofed face
-                            continue
+                        # Never run recognition or mark attendance on any spoof frame
+                        continue
 
-                        # 4b. High-resolution face alignment for sharp SFace embedding
-                        scale_x = orig_w / float(proc_w)
-                        scale_y = orig_h / float(proc_h)
-                        scaled_yunet_output = matched_det.raw_yunet_output.copy()
-                        scaled_yunet_output[[0, 2, 4, 6, 8, 10, 12]] *= scale_x
-                        scaled_yunet_output[[1, 3, 5, 7, 9, 11, 13]] *= scale_y
+                    # 4b. High-resolution face alignment for sharp SFace embedding
+                    scale_x = orig_w / float(proc_w)
+                    scale_y = orig_h / float(proc_h)
+                    scaled_yunet_output = matched_det.raw_yunet_output.copy()
+                    scaled_yunet_output[[0, 2, 4, 6, 8, 10, 12]] *= scale_x
+                    scaled_yunet_output[[1, 3, 5, 7, 9, 11, 13]] *= scale_y
 
-                        try:
-                            aligned = self.recognizer.align_crop_raw(frame, scaled_yunet_output)
-                            if aligned is None or aligned.shape[:2] != (112, 112):
-                                aligned = self.recognizer.align_and_crop(scaled_frame, matched_det)
-                        except Exception:
+                    try:
+                        aligned = self.recognizer.align_crop_raw(frame, scaled_yunet_output)
+                        if aligned is None or aligned.shape[:2] != (112, 112):
                             aligned = self.recognizer.align_and_crop(scaled_frame, matched_det)
+                    except Exception:
+                        aligned = self.recognizer.align_and_crop(scaled_frame, matched_det)
 
-                        embedding = self.recognizer.extract_embedding(aligned)
+                    # Pose- & lighting-robust embedding (auto flip-TTA for off-angle faces)
+                    embedding = self.recognizer.extract_embedding_robust(
+                        aligned, yaw_ratio=matched_det.pose_yaw_ratio
+                    )
 
-                        # 4c. Cosine similarity match
-                        match_res = self.matcher.match(embedding)
-                        current_frame_matches[track.track_id] = match_res
+                    # Quality weight for multi-frame centroid fusion (sharper, larger, more-frontal frames weigh more)
+                    size_factor = min(1.0, matched_det.bbox[2] / 64.0)
+                    sharp_factor = min(1.0, max(0.30, matched_det.blur_score / 45.0))
+                    quality_weight = matched_det.pose_frontality * sharp_factor * (0.5 + 0.5 * size_factor)
 
-                        # 4d. Multi-frame confirmation
-                        attendance_event = self.confirmation_engine.record_observation(
-                            track=track,
-                            match=match_res,
-                            camera_id=self.camera_id,
-                            current_timestamp=timestamp,
-                        )
+                    # 4c. Cohort-calibrated & look-alike-guarded cosine match
+                    match_res = self.matcher.match(embedding)
+                    frame_candidates.append((track, embedding, quality_weight, match_res))
 
-                        # 4e. Dispatch verified attendance event
-                        if attendance_event is not None and self.on_attendance_event is not None:
-                            try:
-                                self.on_attendance_event(attendance_event)
-                            except Exception as cb_err:
-                                logger.error(f"Error in on_attendance_event callback: {cb_err}")
+                except Exception as det_err:
+                    logger.debug(f"Feature extraction error on track #{track.track_id}: {det_err}")
 
-                    except Exception as det_err:
-                        logger.debug(f"Feature extraction error on track #{track.track_id}: {det_err}")
+            # 4d. Group uniqueness guard: two simultaneous tracks in the same frame cannot both
+            # claim the exact same student_id — keep only the highest-confidence track confident.
+            best_track_for_student: Dict[str, Tuple[int, float]] = {}
+            for track, _, _, m in frame_candidates:
+                if m.is_confident_match and m.student_id:
+                    prev = best_track_for_student.get(m.student_id)
+                    if prev is None or m.similarity_score > prev[1]:
+                        best_track_for_student[m.student_id] = (track.track_id, m.similarity_score)
+
+            for track, embedding, quality_weight, match_res in frame_candidates:
+                if (
+                    match_res.is_confident_match
+                    and match_res.student_id
+                    and best_track_for_student.get(match_res.student_id, (track.track_id, 0.0))[0] != track.track_id
+                ):
+                    match_res = RecognitionMatch(
+                        student_id=match_res.student_id,
+                        student_name=match_res.student_name,
+                        roll_number=match_res.roll_number,
+                        similarity_score=match_res.similarity_score,
+                        second_best_score=match_res.second_best_score,
+                        margin=match_res.margin,
+                        z_score=match_res.z_score,
+                        top_candidate_id=None,
+                        is_confident_match=False,
+                        is_ambiguous=True,
+                        status_label="AMBIGUOUS",
+                    )
+
+                current_frame_matches[track.track_id] = match_res
+
+                # 4e. Multi-frame confirmation (standard vote + fast lock + off-angle fused centroid)
+                attendance_event = self.confirmation_engine.record_observation(
+                    track=track,
+                    match=match_res,
+                    camera_id=self.camera_id,
+                    current_timestamp=timestamp,
+                    embedding=embedding,
+                    quality_weight=quality_weight,
+                    matcher=self.matcher,
+                )
+
+                # 4f. Dispatch verified attendance event
+                if attendance_event is not None and self.on_attendance_event is not None:
+                    try:
+                        self.on_attendance_event(attendance_event)
+                    except Exception as cb_err:
+                        logger.error(f"Error in on_attendance_event callback: {cb_err}")
 
             # 5. Prune stale track states
             active_ids = [t.track_id for t in tracked_faces]

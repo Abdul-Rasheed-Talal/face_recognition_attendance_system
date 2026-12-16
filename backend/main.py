@@ -4,6 +4,7 @@ Initializes database schema, seed fixtures, computer vision inference engine, an
 """
 
 import os
+import time
 import asyncio
 import logging
 from contextlib import asynccontextmanager
@@ -240,7 +241,15 @@ async def lifespan(app: FastAPI):
         async def _persist():
             try:
                 async with AsyncSessionLocal() as db:
-                    await AttendanceService.process_candidate_event(db, event)
+                    rec = await AttendanceService.process_candidate_event(db, event)
+                    if rec is None:
+                        # Student arrived early (before the 2-min entry window) or outside schedule:
+                        # use a short 15s cooldown instead of 30m so they can mark attendance as soon
+                        # as the window opens, and allow the active track to re-verify later.
+                        confirmation_engine.set_short_cooldown(event.student_id, seconds=15.0)
+                        active_track = tracker.active_tracks.get(event.track_id)
+                        if active_track is not None:
+                            active_track.is_attendance_recorded = False
             except Exception as exc:
                 logger.error(f"Failed persisting attendance event for {event.student_name}: {exc}", exc_info=True)
         asyncio.run_coroutine_threadsafe(_persist(), main_loop)
@@ -340,6 +349,54 @@ async def websocket_attendance_endpoint(websocket: WebSocket):
         ws_manager.disconnect(websocket)
     except Exception:
         ws_manager.disconnect(websocket)
+
+
+@app.websocket("/ws/camera")
+async def websocket_camera_stream(websocket: WebSocket, raw: int = 0):
+    """
+    Zero-leak, client-paced binary JPEG video stream over WebSocket.
+    Replaces infinite HTTP/1.1 MJPEG <img> streams so Chrome NEVER exhausts its
+    6-connection per-origin pool or freezes the UI when switching tabs.
+    """
+    await websocket.accept()
+    engine_cv = getattr(app.state, "recognition_engine", None)
+    if not engine_cv:
+        await websocket.close(code=1013)
+        return
+
+    loop = asyncio.get_running_loop()
+    last_seq = -1
+    min_interval = 0.05  # Smooth 20 FPS ceiling
+    last_sent = 0.0
+    try:
+        while True:
+            now = time.perf_counter()
+            gap = min_interval - (now - last_sent)
+            if gap > 0.002:
+                await asyncio.sleep(gap)
+
+            if raw:
+                last_seq, frame_bytes = await loop.run_in_executor(
+                    None, engine_cv.get_next_raw_jpeg, last_seq, 0.30
+                )
+            else:
+                last_seq, frame_bytes = await loop.run_in_executor(
+                    None, engine_cv.get_next_annotated_jpeg, last_seq, 0.30
+                )
+
+            if frame_bytes is not None:
+                await websocket.send_bytes(frame_bytes)
+                last_sent = time.perf_counter()
+                # Wait for browser paint-ack (natural backpressure + instant disconnect detection)
+                ack = await asyncio.wait_for(websocket.receive_text(), timeout=8.0)
+                if ack == "close":
+                    break
+            else:
+                await asyncio.sleep(0.05)
+    except (WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError, RuntimeError):
+        pass
+    except Exception as exc:
+        logger.debug(f"Camera WS closed: {exc}")
 
 
 # Mount benchmarks directory if present

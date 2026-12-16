@@ -164,7 +164,7 @@ class TimetableSlot(Base):
     teacher_name = Column(String(100), nullable=False, default="")
     start_time_str = Column(String(5), nullable=False)  # "08:30" (24h local time)
     end_time_str = Column(String(5), nullable=False)    # "10:00"
-    late_grace_minutes = Column(Integer, default=15)
+    late_grace_minutes = Column(Integer, default=8)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), default=get_utc_now)
 
@@ -181,7 +181,7 @@ class LabSession(Base):
     class_id = Column(String(36), ForeignKey("classes.id", ondelete="RESTRICT"), nullable=False)
     start_time = Column(DateTime(timezone=True), nullable=False)
     end_time = Column(DateTime(timezone=True), nullable=False)
-    late_grace_minutes = Column(Integer, default=15)
+    late_grace_minutes = Column(Integer, default=8)
     status = Column(String(20), default="SCHEDULED")  # SCHEDULED, ACTIVE, COMPLETED, CANCELLED, RESCHEDULED
     timetable_slot_id = Column(String(36), nullable=True, index=True)
     subject_title = Column(String(120), nullable=True)

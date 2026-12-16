@@ -86,6 +86,8 @@ export interface DashboardStatistics {
   late_today: number;
   absent_today: number;
   overall_attendance_pct: number;
+  scheduled_classes_today?: string[];
+  scheduled_sessions_count?: number;
   active_session?: {
     session_id: string;
     status: string;

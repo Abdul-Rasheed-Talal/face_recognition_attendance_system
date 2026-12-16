@@ -38,75 +38,100 @@ router = APIRouter(prefix="/reports", tags=["Analytics & Reports"])
 
 @router.get("/statistics", response_model=DashboardStatisticsOut)
 async def get_dashboard_statistics(request: Request, db: AsyncSession = Depends(get_db)):
-    """Computes live institutional attendance KPIs and camera telemetry."""
-    # Count total active students
-    total_res = await db.execute(
-        select(func.count(Student.id)).where(Student.status == "ACTIVE")
-    )
-    total_students = total_res.scalar() or 0
+    """
+    Computes live attendance KPIs strictly for TODAY's scheduled timetable classes
+    (never inflating the home count with classes that have no lab scheduled today).
+    """
+    from backend.app.api.v1.endpoints.timetable import sync_sessions_for_date
 
-    # "Today" in the institution's timezone (Asia/Karachi), not UTC:
-    # with UTC, an evening lab counted on the wrong day (5 h offset).
-    # Timestamps are stored in UTC, so convert the PKT day boundaries.
+    # "Today" in the institution's timezone (Asia/Karachi)
     pkt = ZoneInfo(settings.TIMEZONE)
     now_pkt = datetime.now(pkt)
+    today_date = now_pkt.date()
     today_start_pkt = now_pkt.replace(hour=0, minute=0, second=0, microsecond=0)
     today_end_pkt = today_start_pkt + timedelta(days=1)
     today_start = today_start_pkt.astimezone(timezone.utc)
     today_end = today_end_pkt.astimezone(timezone.utc)
 
-    # Today's records
-    records_res = await db.execute(
-        select(AttendanceRecord.status, func.count(AttendanceRecord.id))
+    # Ensure today's weekly timetable slots are synced into LabSession rows
+    await sync_sessions_for_date(db, today_date)
+
+    # Fetch ONLY today's non-cancelled scheduled sessions
+    sessions_res = await db.execute(
+        select(LabSession)
+        .options(selectinload(LabSession.class_group))
         .where(
-            and_(
-                AttendanceRecord.timestamp >= today_start,
-                AttendanceRecord.timestamp < today_end,
-            )
-        )
-        .group_by(AttendanceRecord.status)
-    )
-    counts = dict(records_res.all())
-
-    present_today = counts.get("PRESENT", 0)
-    late_today = counts.get("LATE", 0)
-    total_attended = present_today + late_today
-
-    # Absent = students who had a session today but were not recorded.
-    # The old formula (total students - attended) counted every student
-    # with no session today as absent.
-    session_classes_res = await db.execute(
-        select(LabSession.class_id).where(
             and_(
                 LabSession.start_time >= today_start,
                 LabSession.start_time < today_end,
                 LabSession.status != "CANCELLED",
             )
-        ).distinct()
+        )
+        .order_by(LabSession.start_time.asc())
     )
-    class_ids_today = [row[0] for row in session_classes_res.all()]
+    today_sessions = sessions_res.scalars().all()
+    today_session_ids = [s.id for s in today_sessions]
+
+    class_id_to_name = {}
+    for s in today_sessions:
+        if s.class_id not in class_id_to_name:
+            class_id_to_name[s.class_id] = s.class_group.name if s.class_group else s.class_id
+
+    class_ids_today = list(class_id_to_name.keys())
+    scheduled_classes_today = sorted(class_id_to_name.values())
+
+    # Total students = ONLY active students belonging to classes scheduled in today's timetable
     if class_ids_today:
         eligible_res = await db.execute(
             select(func.count(Student.id)).where(
                 and_(Student.status == "ACTIVE", Student.class_id.in_(class_ids_today))
             )
         )
-        eligible_today = eligible_res.scalar() or 0
+        scheduled_students_today = eligible_res.scalar() or 0
     else:
-        eligible_today = 0
-    absent_today = max(0, eligible_today - total_attended)
+        scheduled_students_today = 0
 
-    pct = round((total_attended / eligible_today * 100.0), 1) if eligible_today > 0 else 0.0
+    # Deduplicate per unique student across today's scheduled sessions so back-to-back
+    # lectures never double-count the same student on the Home summary cards.
+    present_students = set()
+    late_students = set()
+    if today_session_ids:
+        records_res = await db.execute(
+            select(AttendanceRecord.student_id, AttendanceRecord.status)
+            .join(Student, AttendanceRecord.student_id == Student.id)
+            .where(
+                and_(
+                    AttendanceRecord.session_id.in_(today_session_ids),
+                    Student.status == "ACTIVE",
+                    Student.class_id.in_(class_ids_today),
+                )
+            )
+        )
+        for sid, st in records_res.all():
+            if st == "PRESENT":
+                present_students.add(sid)
+            elif st == "LATE":
+                late_students.add(sid)
+        # If a student was PRESENT in one lecture and LATE in another today, count once as PRESENT
+        late_students -= present_students
+
+    present_today = len(present_students)
+    late_today = len(late_students)
+    total_attended = present_today + late_today
+    absent_today = max(0, scheduled_students_today - total_attended)
+    pct = round((total_attended / scheduled_students_today * 100.0), 1) if scheduled_students_today > 0 else 0.0
 
     # Active session details
     active_sess = await AttendanceService.get_active_session_for_lab(db)
     active_sess_data = None
     if active_sess:
+        st_utc = active_sess.start_time if active_sess.start_time.tzinfo else active_sess.start_time.replace(tzinfo=timezone.utc)
+        en_utc = active_sess.end_time if active_sess.end_time.tzinfo else active_sess.end_time.replace(tzinfo=timezone.utc)
         active_sess_data = {
             "session_id": active_sess.id,
             "status": active_sess.status,
-            "start_time": active_sess.start_time.isoformat(),
-            "end_time": active_sess.end_time.isoformat(),
+            "start_time": st_utc.isoformat(),
+            "end_time": en_utc.isoformat(),
         }
 
     # Camera telemetry
@@ -114,11 +139,13 @@ async def get_dashboard_statistics(request: Request, db: AsyncSession = Depends(
     cam_health = engine.get_health_status() if engine else {"camera_connected": False}
 
     return DashboardStatisticsOut(
-        total_students=total_students,
+        total_students=scheduled_students_today,
         present_today=present_today,
         late_today=late_today,
         absent_today=absent_today,
         overall_attendance_pct=pct,
+        scheduled_classes_today=scheduled_classes_today,
+        scheduled_sessions_count=len(today_sessions),
         active_session=active_sess_data,
         camera_health=cam_health,
     )

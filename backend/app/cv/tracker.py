@@ -46,7 +46,7 @@ class FaceTracker:
 
     def __init__(
         self,
-        max_missed_frames: int = 6,
+        max_missed_frames: int = 10,
         min_iou_match: float = 0.15,
         max_centroid_distance_px: float = 140.0,
         trajectory_history_len: int = 30,
@@ -59,9 +59,21 @@ class FaceTracker:
         self.next_track_id: int = 1
         self.active_tracks: Dict[int, TrackedFace] = {}
 
+    @staticmethod
+    def _predict_centroid(track: TrackedFace) -> Tuple[float, float]:
+        """Linear velocity prediction to stay locked onto walking students in groups."""
+        tx, ty = track.trajectory[-1]
+        if len(track.trajectory) >= 2 and track.frames_missed <= 2:
+            px, py = track.trajectory[-2]
+            vx = max(-45.0, min(45.0, tx - px))
+            vy = max(-45.0, min(45.0, ty - py))
+            return (tx + 0.65 * vx, ty + 0.65 * vy)
+        return (tx, ty)
+
     def update(self, detected_faces: List[DetectedFace], current_timestamp: Optional[float] = None) -> List[TrackedFace]:
         """
-        Updates active tracks with newly detected faces.
+        Updates active tracks with newly detected faces using velocity-predicted centroid,
+        IoU, and scale consistency (prevents foreground/background ID swaps in groups).
         Returns the list of active tracked faces in the current frame.
         """
         now = current_timestamp if current_timestamp is not None else time.time()
@@ -79,6 +91,7 @@ class FaceTracker:
             to_remove = []
             for track_id, track in self.active_tracks.items():
                 track.frames_missed += 1
+                track.latest_detection = None
                 if track.frames_missed > self.max_missed_frames:
                     to_remove.append(track_id)
             for track_id in to_remove:
@@ -91,19 +104,36 @@ class FaceTracker:
 
         for i, tid in enumerate(track_ids):
             track = self.active_tracks[tid]
-            tx, ty = track.trajectory[-1]
+            pred_x, pred_y = self._predict_centroid(track)
+            tw = max(1.0, float(track.current_bbox[2]))
+            # Scale max jump distance to face size so crowded groups don't cross-swap
+            adaptive_max_dist = min(
+                self.max_centroid_distance_px,
+                max(78.0, tw * (2.2 + 0.3 * min(track.frames_missed, 4))),
+            )
+
             for j, det in enumerate(valid_detections):
                 dx, dy = det.centroid
-                dist = np.hypot(tx - dx, ty - dy)
+                dist = float(np.hypot(pred_x - dx, pred_y - dy))
                 iou = calculate_iou(track.current_bbox, det.bbox)
+                dw = max(1.0, float(det.bbox[2]))
+                size_ratio = max(tw / dw, dw / tw)
 
-                # Matching metric: allow match if close in distance even if IoU is zero (e.g. distant small face moving between frames)
-                if dist > self.max_centroid_distance_px and iou < self.min_iou_match:
+                # Reject impossible jumps or mismatched foreground/background face sizes
+                if (dist > adaptive_max_dist and iou < self.min_iou_match) or (size_ratio > 2.3 and iou < 0.15):
                     cost_matrix[i, j] = 9999.0
                 elif iou > 0:
-                    cost_matrix[i, j] = (1.0 - iou) + 0.5 * (dist / self.max_centroid_distance_px)
+                    cost_matrix[i, j] = (
+                        (1.0 - iou)
+                        + 0.45 * (dist / adaptive_max_dist)
+                        + 0.25 * (size_ratio - 1.0)
+                    )
                 else:
-                    cost_matrix[i, j] = 1.0 + (dist / self.max_centroid_distance_px)
+                    cost_matrix[i, j] = (
+                        1.0
+                        + (dist / adaptive_max_dist)
+                        + 0.35 * (size_ratio - 1.0)
+                    )
 
         # Greedy bipartite matching
         matched_tracks = set()
@@ -131,6 +161,7 @@ class FaceTracker:
             if i not in matched_tracks:
                 track = self.active_tracks[tid]
                 track.frames_missed += 1
+                track.latest_detection = None
                 if track.frames_missed > self.max_missed_frames:
                     to_remove.append(tid)
 
@@ -156,6 +187,7 @@ class FaceTracker:
             last_seen_timestamp=timestamp,
             frames_tracked=1,
             frames_missed=0,
+            latest_detection=det,
         )
         self.active_tracks[tid] = new_track
 
@@ -163,6 +195,7 @@ class FaceTracker:
         track = self.active_tracks[track_id]
         track.current_bbox = det.bbox
         track.landmarks = det.landmarks
+        track.latest_detection = det
         track.trajectory.append(det.centroid)
         if len(track.trajectory) > self.trajectory_history_len:
             track.trajectory.pop(0)

@@ -330,10 +330,17 @@ async def generate_mjpeg_stream(engine, request: Request, raw: bool = False):
     """
     loop = asyncio.get_running_loop()
     last_seq = -1
+    min_frame_interval = 0.05  # Steady 20 FPS ceiling prevents browser MJPEG catch-up bursts
+    last_sent = 0.0
     try:
         while True:
             if await request.is_disconnected():
                 break
+
+            now = time.perf_counter()
+            wait_gap = min_frame_interval - (now - last_sent)
+            if wait_gap > 0.002:
+                await asyncio.sleep(wait_gap)
 
             if raw:
                 last_seq, frame_bytes = await loop.run_in_executor(
@@ -348,6 +355,7 @@ async def generate_mjpeg_stream(engine, request: Request, raw: bool = False):
                 break
 
             if frame_bytes is not None:
+                last_sent = time.perf_counter()
                 length = str(len(frame_bytes)).encode("ascii")
                 yield (
                     b"--frame\r\n"

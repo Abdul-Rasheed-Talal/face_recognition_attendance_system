@@ -4,6 +4,7 @@ Evaluates student eligibility, session timeframes, late grace thresholds, and du
 """
 
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import logging
 from typing import Optional, List, Dict, Any
 from fastapi import HTTPException
@@ -60,13 +61,11 @@ class AttendanceService:
         db: AsyncSession, student: Student, current_time: Optional[datetime] = None
     ) -> Optional[LabSession]:
         """
-        Resolves the timetable session for a specific student. Strict:
-        the session must be for the student's own class, status ACTIVE or
-        SCHEDULED, and the current time must be inside the entry window
-        (up to 45 mins before start, up to 10 mins after end). The old
-        fallbacks are gone — one returned any ACTIVE session for the class
-        regardless of time, the other returned any ACTIVE session at all,
-        so a DAE CIT 1st-year student could be marked in a 3rd-year class.
+        Resolves the timetable session for a specific student. Strict anti-bunking gate:
+        the session must be for the student's own class, status ACTIVE/SCHEDULED/RESCHEDULED,
+        and the current time must be inside the strict entry window:
+          - opens `ATTENDANCE_EARLY_ENTRY_MINUTES` (2 minutes) before lecture start
+          - closes at exact lecture `end_time` (prevents previous lecture stealing next slot)
         """
         now = current_time or datetime.now(timezone.utc)
         if now.tzinfo is None:
@@ -76,6 +75,7 @@ class AttendanceService:
         await sync_sessions_for_date(db)
         await AttendanceService.auto_close_expired_sessions(db, now)
 
+        early_mins = max(0, int(settings.ATTENDANCE_EARLY_ENTRY_MINUTES))
         # IMPORTANT: Do timedelta arithmetic on Python `now`, NOT on SQLite column
         # `LabSession.start_time` (SQLite cannot subtract timedelta from TEXT datetimes).
         query = (
@@ -84,8 +84,8 @@ class AttendanceService:
                 and_(
                     LabSession.class_id == student.class_id,
                     LabSession.status.in_(["ACTIVE", "SCHEDULED", "RESCHEDULED"]),
-                    LabSession.start_time <= now + timedelta(minutes=45),
-                    LabSession.end_time >= now - timedelta(minutes=10),
+                    LabSession.start_time <= now + timedelta(minutes=early_mins),
+                    LabSession.end_time >= now,
                 )
             )
             .order_by(LabSession.start_time.asc())
@@ -262,17 +262,60 @@ class AttendanceService:
 
         if active_session is None:
             class_name = student.class_group.name if student.class_group else "Unknown Class"
-            logger.info(
-                f"Student {student.full_name} ({student.roll_number}) entered gate, but no scheduled class found in timetable for {class_name} at this time."
+            crossing_dt_utc = (
+                crossing_dt
+                if crossing_dt.tzinfo is not None
+                else crossing_dt.replace(tzinfo=timezone.utc)
             )
+            # Check if student arrived early for an upcoming lecture today
+            pkt = ZoneInfo(settings.TIMEZONE)
+            today_end_utc = (
+                crossing_dt_utc.astimezone(pkt)
+                .replace(hour=0, minute=0, second=0, microsecond=0)
+                + timedelta(days=1)
+            ).astimezone(timezone.utc)
+            early_mins = max(0, int(settings.ATTENDANCE_EARLY_ENTRY_MINUTES))
+            upcoming_res = await db.execute(
+                select(LabSession)
+                .options(selectinload(LabSession.subject))
+                .where(
+                    and_(
+                        LabSession.class_id == student.class_id,
+                        LabSession.status.in_(["ACTIVE", "SCHEDULED", "RESCHEDULED"]),
+                        LabSession.start_time > crossing_dt_utc + timedelta(minutes=early_mins),
+                        LabSession.start_time < today_end_utc,
+                    )
+                )
+                .order_by(LabSession.start_time.asc())
+            )
+            upcoming = upcoming_res.scalars().first()
+            if upcoming is not None:
+                up_start_utc = (
+                    upcoming.start_time
+                    if upcoming.start_time.tzinfo is not None
+                    else upcoming.start_time.replace(tzinfo=timezone.utc)
+                )
+                up_start_local = up_start_utc.astimezone(pkt)
+                open_local = (up_start_utc - timedelta(minutes=early_mins)).astimezone(pkt)
+                start_12h = up_start_local.strftime("%I:%M %p").lstrip("0")
+                open_12h = open_local.strftime("%I:%M %p").lstrip("0")
+                subj_label = upcoming.subject_title or (upcoming.subject.name if upcoming.subject else "Lab")
+                notice_msg = (
+                    f"{student.full_name} ({student.roll_number}) arrived early — "
+                    f"{subj_label} starts at {start_12h} (attendance opens at {open_12h})."
+                )
+            else:
+                notice_msg = f"Detected {student.full_name} ({student.roll_number}), but no class is scheduled right now."
+
+            logger.info(notice_msg)
             await ws_manager.broadcast_json({
                 "type": "ATTENDANCE_NOTICE",
                 "student_id": student.id,
                 "student_name": student.full_name,
                 "roll_number": student.roll_number,
                 "class_name": class_name,
-                "message": f"Detected {student.full_name} ({student.roll_number}), but no class is scheduled right now.",
-                "timestamp": crossing_dt.isoformat(),
+                "message": notice_msg,
+                "timestamp": crossing_dt_utc.isoformat(),
             })
             return None
 
@@ -353,7 +396,12 @@ class AttendanceService:
             f"marked {status} for {subject_title} ({class_label}) [conf: {event.confidence:.3f}]"
         )
 
-        # 6. Broadcast event to live WebSocket clients
+        # 6. Broadcast event to live WebSocket clients (always emit UTC-aware ISO timestamp)
+        record_ts_utc = (
+            record.timestamp
+            if record.timestamp.tzinfo is not None
+            else record.timestamp.replace(tzinfo=timezone.utc)
+        )
         await ws_manager.broadcast_json({
             "type": "ATTENDANCE_RECORDED",
             "record_id": record.id,
@@ -365,7 +413,7 @@ class AttendanceService:
             "session_id": loaded_session.id,
             "status": status,
             "confidence": event.confidence,
-            "timestamp": record.timestamp.isoformat(),
+            "timestamp": record_ts_utc.isoformat(),
         })
 
         return record

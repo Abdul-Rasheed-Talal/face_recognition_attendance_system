@@ -37,6 +37,8 @@ class DetectedFace:
     blur_score: float  # Laplacian variance
     is_valid_quality: bool = True
     rejection_reason: Optional[str] = None
+    pose_yaw_ratio: float = 0.0      # 0.0 = straight frontal, ~0.5 = ~30 deg turn, >0.9 = extreme profile
+    pose_frontality: float = 1.0     # 0.15..1.0 quality weight for multi-frame embedding fusion
 
     @property
     def centroid(self) -> Tuple[float, float]:
@@ -67,6 +69,7 @@ class TrackedFace:
     confirmed_confidence: Optional[float] = None
     is_attendance_recorded: bool = False
     lockout_until_timestamp: float = 0.0
+    latest_detection: Optional[DetectedFace] = None
 
 
 @dataclass
@@ -78,6 +81,8 @@ class RecognitionMatch:
     similarity_score: float
     second_best_score: float = 0.0
     margin: float = 0.0
+    z_score: float = 0.0
+    top_candidate_id: Optional[str] = None
     is_confident_match: bool = False
     is_ambiguous: bool = False
     status_label: str = "UNKNOWN"  # "CONFIRMED", "AMBIGUOUS", "UNKNOWN"

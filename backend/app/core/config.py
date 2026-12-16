@@ -90,7 +90,7 @@ class Settings(BaseSettings):
     HIKVISION_PORT: int = 554
     HIKVISION_USERNAME: str = "admin"
     HIKVISION_PASSWORD: str = ""
-    HIKVISION_STREAM_CHANNEL: int = 101  # 101 = Main Stream (High Res / 1080p), 102 = Sub Stream (Faster / Lower CPU)
+    HIKVISION_STREAM_CHANNEL: int = 102  # 102 = Sub Stream (Smooth H.264 / Low CPU / Zero Lag), 101 = Main Stream (HEVC 1080p)
 
     @property
     def effective_camera_source(self) -> Union[str, int]:
@@ -118,7 +118,8 @@ class Settings(BaseSettings):
     ENTRY_DIRECTION_NORMAL_Y: float = 1.0
 
     # Business Rules
-    DEFAULT_LATE_GRACE_MINUTES: int = 15
+    DEFAULT_LATE_GRACE_MINUTES: int = 8
+    ATTENDANCE_EARLY_ENTRY_MINUTES: int = 2
     AUTO_CLOSE_SESSION_HOURS: int = 4
 
 

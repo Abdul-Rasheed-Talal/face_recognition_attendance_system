@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { LiveAttendanceEvent } from '../types';
 
-export function useWebSocket(onEvent?: (event: LiveAttendanceEvent) => void) {
+export function useWebSocket(onEvent?: (event: LiveAttendanceEvent) => void, enabled = true) {
   const [isConnected, setIsConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<any>(null);
   const pingIntervalRef = useRef<any>(null);
+  const onEventRef = useRef(onEvent);
+  onEventRef.current = onEvent;
 
   const connect = useCallback(() => {
+    if (!enabled) return;
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const host = window.location.port === '8000'
@@ -31,8 +34,8 @@ export function useWebSocket(onEvent?: (event: LiveAttendanceEvent) => void) {
         try {
           if (event.data === 'pong') return;
           const data: LiveAttendanceEvent = JSON.parse(event.data);
-          if (onEvent) {
-            onEvent(data);
+          if (onEventRef.current) {
+            onEventRef.current(data);
           }
         } catch (err) {
           console.debug('Failed to parse WebSocket message:', err);
@@ -42,8 +45,10 @@ export function useWebSocket(onEvent?: (event: LiveAttendanceEvent) => void) {
       ws.onclose = () => {
         setIsConnected(false);
         if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
-        // Reconnect after 3 seconds
-        reconnectTimeoutRef.current = setTimeout(connect, 3000);
+        // Reconnect after 3 seconds only if still mounted & enabled
+        if (enabled && wsRef.current === ws) {
+          reconnectTimeoutRef.current = setTimeout(connect, 3000);
+        }
       };
 
       ws.onerror = (err) => {
@@ -54,16 +59,22 @@ export function useWebSocket(onEvent?: (event: LiveAttendanceEvent) => void) {
       console.debug('WebSocket connection error:', e);
       reconnectTimeoutRef.current = setTimeout(connect, 3000);
     }
-  }, [onEvent]);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) {
+      setIsConnected(false);
+      return;
+    }
     connect();
     return () => {
-      if (wsRef.current) wsRef.current.close();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) ws.close();
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
     };
-  }, [connect]);
+  }, [connect, enabled]);
 
   return { isConnected };
 }

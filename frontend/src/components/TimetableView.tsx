@@ -62,7 +62,7 @@ export const TimetableView: React.FC = () => {
   const [slotTeacher, setSlotTeacher] = useState('');
   const [slotStart, setSlotStart] = useState('08:30');
   const [slotEnd, setSlotEnd] = useState('10:00');
-  const [slotGrace, setSlotGrace] = useState(15);
+  const [slotGrace, setSlotGrace] = useState(8);
 
   // Extra One-Off Lab Session Modal
   const [isExtraModalOpen, setIsExtraModalOpen] = useState(false);
@@ -71,7 +71,7 @@ export const TimetableView: React.FC = () => {
   const [extraTeacher, setExtraTeacher] = useState('');
   const [extraStart, setExtraStart] = useState('10:00');
   const [extraEnd, setExtraEnd] = useState('11:30');
-  const [extraGrace, setExtraGrace] = useState(15);
+  const [extraGrace, setExtraGrace] = useState(8);
   const [extraNote, setExtraNote] = useState('Makeup / Extra Computer Lab Class');
 
   // Reschedule Modal (when teacher is absent or class time shifts)
@@ -129,7 +129,7 @@ export const TimetableView: React.FC = () => {
     setSlotTeacher('');
     setSlotStart('08:30');
     setSlotEnd('10:00');
-    setSlotGrace(15);
+    setSlotGrace(8);
     setModalError(null);
     setIsSlotModalOpen(true);
   };
